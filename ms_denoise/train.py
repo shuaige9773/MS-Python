@@ -22,7 +22,7 @@ from torch.utils.data import DataLoader
 
 from .dataset import load_cubes, make_validation_set, MultispectralDataset, split_items
 from .io_utils import find_spectral_items, item_name
-from .models import (MODEL_REGISTRY, WEIGHTS_DIR, build_model, default_device, model_title,
+from .models import (DEFAULT_LR, MODEL_REGISTRY, WEIGHTS_DIR, build_model, default_device, model_title,
                      save_checkpoint, weights_path)
 from .noise import NOISE_TYPES, describe_noise
 
@@ -49,17 +49,19 @@ def evaluate_psnr(model, samples, device, batch_size=8):
     return float(np.mean(values))
 
 
-def train_model(name, train_cubes, val_samples, epochs=100, batch_size=16, lr=1e-3, patch_size=64,
+def train_model(name, train_cubes, val_samples, epochs=100, batch_size=16, lr=None, patch_size=64,
                 patches_per_image=64, noise_type="gaussian", noise_params=None, device=None,
                 weights_dir=None, seed=0, time_limit=None, progress=None, stop_event=None, meta=None):
     """训练单个模型，验证集 MPSNR 最高时保存权重。
 
-    学习率按余弦退火从 lr 降到 lr/100；给出 time_limit（秒）时按已用时间的比例退火，到时结束训练。
+    学习率按余弦退火从 lr 降到 lr/100（lr 缺省时取 models.DEFAULT_LR 中该模型的值）；
+    给出 time_limit（秒）时按已用时间的比例退火，到时结束训练。
     progress(epoch, epochs, train_loss, val_psnr, elapsed) 在每个 epoch 结束时调用；
     stop_event（threading.Event）被置位时抛出 TrainingStopped。
     返回 {"best_psnr", "weights", "history"}。
     """
     torch.manual_seed(seed)
+    lr = lr or DEFAULT_LR.get(name, 1e-3)
     device = torch.device(device) if device else default_device()
     bands = train_cubes[0].shape[2]
 
@@ -171,7 +173,8 @@ def main(argv=None):
     parser.add_argument("--time-limit", type=float, default=None,
                         help="每个模型的最长训练时间（分钟），到时自动结束")
     parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--lr", type=float, default=None,
+                        help="初始学习率，缺省时 MS-ResNet 为 3e-4、DAE-SPP 为 1e-3")
     parser.add_argument("--patch-size", type=int, default=64)
     parser.add_argument("--patches-per-image", type=int, default=64)
     parser.add_argument("--noise-type", default="gaussian", choices=list(NOISE_TYPES))

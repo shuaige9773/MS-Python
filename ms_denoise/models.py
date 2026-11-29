@@ -65,6 +65,10 @@ class MSResNet(nn.Module):
             *[ResidualBlock(num_features, use_se=True) for _ in range(num_blocks)]
         )
         self.conv_out = nn.Conv2d(num_features, out_channels, 3, padding=1)
+        # 输出层初始化为 0：网络一开始预测的噪声为 0，即输出 = 输入（恒等映射）。
+        # 默认的随机初始化会在训练初期"预测"出很大的假噪声，收敛明显变慢。
+        nn.init.zeros_(self.conv_out.weight)
+        nn.init.zeros_(self.conv_out.bias)
 
     @property
     def bands(self):
@@ -161,6 +165,9 @@ MODEL_REGISTRY = {
     "ms_resnet": ("MS-ResNet", MSResNet),
     "dae_spp": ("DAE-SPP", DAE_SPP),
 }
+
+# 默认初始学习率（Adam）。MS-ResNet 用 1e-3 时训练不稳定、收敛很慢，实测 3e-4 明显更好。
+DEFAULT_LR = {"ms_resnet": 3e-4, "dae_spp": 1e-3}
 
 # 旧版权重文件（只保存了 state_dict）中，用来推断输入波段数的参数名
 _INPUT_WEIGHTS = ("conv_in.weight", "encoder.0.0.weight")
