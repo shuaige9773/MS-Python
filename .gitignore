@@ -4,9 +4,5 @@ __pycache__/
 venv/
 .pytest_cache/
 
-# 训练得到的权重和训练曲线（体积较大，如需共享可删除这两行）
-models/*.pth
-models/*_history.csv
-
-# 批量处理输出
-results/
+# 数据集体积较大，请单独下载（见 README）
+data/

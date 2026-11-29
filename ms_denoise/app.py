@@ -1,28 +1,28 @@
 """Tkinter 图形界面。
 
-线程模型：耗时操作（加噪、去噪、比较、批量处理、训练）在后台线程执行；
+图像在程序内部是 float32 的多光谱数组（H×W×B，取值 [0, 1]），显示时做伪彩色合成或单波段显示。
+
+线程模型：耗时操作（读取、加噪、去噪、比较、批量处理、训练）在后台线程执行；
 Tk 控件不是线程安全的，所以参数一律在主线程读取后传给后台任务，
 后台任务只返回结果，界面由主线程通过 after() 轮询后更新。
 """
 
-import math
-import platform
 import threading
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
 from tkinter import HORIZONTAL, Scale, Scrollbar, filedialog, messagebox, simpledialog, ttk
 
-import cv2
-import matplotlib
-import numpy as np
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
 
 from . import denoise, metrics, noise
 from .batch import batch_process
-from .io_utils import IMAGE_EXTS, imread, imwrite
-from .models import MODEL_REGISTRY, default_device, denoise_with_model, load_model, model_title
-from .train import TrainingStopped, load_images, train_model
+from .io_utils import ALL_EXTS, item_name, load_spectral, save_spectral
+from .models import (MODEL_REGISTRY, build_model, default_device, denoise_with_model, load_model,
+                     model_title)
+from .train import TrainingStopped, prepare_training, train_model
+from .visual import (band_label, comparison_figure, default_rgb_bands, display_gain, plot_spectra,
+                     render_band, render_rgb, setup_chinese_font, spectral_angle)
 
 TRADITIONAL_METHODS = ("mean", "median", "wavelet")
 
@@ -31,20 +31,25 @@ class ImageDenoisingApp:
     def __init__(self, root):
         self.root = root
         self.root.title("多光谱图像噪声添加与去噪处理")
-        self.root.geometry("1280x800")
+        self.root.geometry("1280x820")
 
         self.setup_styles()
-        self.setup_chinese_font()
+        setup_chinese_font()
 
-        # 图像数据（均为 BGR uint8）
-        self.original_img = None
-        self.noisy_img = None
-        self.denoised_img = None
+        # 图像数据（float32，H×W×B，[0, 1]）
+        self.original = None
+        self.noisy = None
+        self.denoised = None
         self.denoised_title = "去噪结果"
+        self.wavelengths = None
+        self.image_name = ""
+        self.gain = 1.0        # 显示增益，三幅图共用
+        self.pixel = None      # 光谱曲线对应的像素 (行, 列)
+        self.image_axes = []
 
         # 图像质量评估指标
-        self.psnr_value = tk.StringVar(value="PSNR: N/A")
-        self.ssim_value = tk.StringVar(value="SSIM: N/A")
+        self.psnr_value = tk.StringVar(value="MPSNR: N/A")
+        self.ssim_value = tk.StringVar(value="MSSIM: N/A")
         self.mse_value = tk.StringVar(value="MSE: N/A")
         self.sam_value = tk.StringVar(value="SAM: N/A")
 
@@ -58,8 +63,10 @@ class ImageDenoisingApp:
 
         # 深度学习模型
         self.device = default_device()
-        self.models = {}    # 模型名 -> nn.Module
-        self.trained = {}   # 模型名 -> 是否加载了训练好的权重
+        self.models = {}         # 模型名 -> 训练好的模型（没有权重时不在字典中）
+        self.model_meta = {}     # 模型名 -> 权重中记录的训练信息
+        self.model_errors = {}   # 模型名 -> 加载失败原因
+        self._random_models = {}  # (模型名, 波段数) -> 随机权重模型（仅用于未训练时的演示）
 
         self.setup_ui()
         self.setup_shortcuts()
@@ -74,36 +81,29 @@ class ImageDenoisingApp:
         style.configure("Title.TLabel", font=("Arial", 14, "bold"))
         style.configure("Processing.TButton", font=("Arial", 10, "bold"))
 
-    def setup_chinese_font(self):
-        """根据操作系统设置 matplotlib 的中文字体。"""
-        system = platform.system()
-        if system == "Windows":
-            fonts = ["Microsoft YaHei", "SimHei"]
-        elif system == "Darwin":
-            fonts = ["PingFang SC", "Heiti SC", "Arial Unicode MS"]
-        else:
-            fonts = ["WenQuanYi Micro Hei", "Noto Sans CJK SC", "Noto Sans SC"]
-        matplotlib.rcParams["font.sans-serif"] = fonts + ["DejaVu Sans"]
-        matplotlib.rcParams["axes.unicode_minus"] = False
-
     def setup_shortcuts(self):
         self.root.bind("<Control-o>", lambda e: self.load_image())
         self.root.bind("<Control-s>", lambda e: self.save_image())
         self.root.bind("<Control-q>", lambda e: self.on_close())
 
     def init_deep_learning_models(self):
-        """创建模型并加载 models/ 目录下的权重。"""
-        errors = []
+        """加载 models/ 目录下训练好的权重。"""
+        self.models.clear()
+        self.model_meta.clear()
+        self.model_errors.clear()
         for name in MODEL_REGISTRY:
             try:
-                self.models[name], self.trained[name] = load_model(name, self.device)
+                model, meta = load_model(name, self.device)
             except Exception as e:  # 权重文件损坏或与模型结构不匹配
-                self.models.pop(name, None)
-                self.trained[name] = False
-                errors.append(f"{model_title(name)}: {e}")
+                self.model_errors[name] = str(e)
+                continue
+            if model is not None:
+                self.models[name] = model
+                self.model_meta[name] = meta
         self.update_model_status()
-        if errors:
-            self.update_status("部分模型加载失败 —— " + "；".join(errors))
+        if self.model_errors:
+            self.update_status("部分模型加载失败 —— " + "；".join(
+                f"{model_title(n)}: {e}" for n, e in self.model_errors.items()))
         else:
             self.update_status(f"就绪 (设备: {self.device})")
 
@@ -134,6 +134,7 @@ class ImageDenoisingApp:
 
         ttk.Label(inner, text="控制面板", style="Title.TLabel").pack(padx=5, pady=5)
         self.create_file_operations(inner)
+        self.create_display_controls(inner)
         self.create_noise_controls(inner)
         self.create_denoise_controls(inner)
         self.create_deep_learning_controls(inner)
@@ -176,11 +177,29 @@ class ImageDenoisingApp:
     def create_file_operations(self, parent):
         frame = ttk.LabelFrame(parent, text="文件操作")
         frame.pack(fill=tk.X, padx=5, pady=5)
-        for text, command in [("加载图像 (Ctrl+O)", self.load_image),
+        for text, command in [("加载图像文件 (Ctrl+O)", self.load_image),
+                              ("加载波段文件夹（如 CAVE 场景）", self.load_band_folder),
                               ("保存结果 (Ctrl+S)", self.save_image),
                               ("批量处理", self.batch_process)]:
             ttk.Button(frame, text=text, command=command,
                        style="Processing.TButton").pack(fill=tk.X, padx=5, pady=2)
+
+    def create_display_controls(self, parent):
+        frame = ttk.LabelFrame(parent, text="显示设置")
+        frame.pack(fill=tk.X, padx=5, pady=5)
+        self.display_mode = tk.StringVar(value="rgb")
+        ttk.Radiobutton(frame, text="伪彩色合成（650/550/450nm 附近波段）", variable=self.display_mode,
+                        value="rgb", command=self.refresh_display).pack(anchor=tk.W)
+        ttk.Radiobutton(frame, text="单波段", variable=self.display_mode, value="band",
+                        command=self.refresh_display).pack(anchor=tk.W)
+        self.band_var = tk.IntVar(value=1)
+        self.band_scale = Scale(frame, from_=1, to=1, orient=HORIZONTAL, resolution=1,
+                                variable=self.band_var, command=lambda v: self.on_band_change())
+        self.band_scale.pack(fill=tk.X, padx=5)
+        self.band_info = ttk.Label(frame, text="未加载图像")
+        self.band_info.pack(anchor=tk.W, padx=5)
+        ttk.Label(frame, text="提示：点击图像可查看该像素的光谱曲线",
+                  foreground="gray").pack(anchor=tk.W, padx=5, pady=(2, 0))
 
     def create_noise_controls(self, parent):
         noise_frame = ttk.LabelFrame(parent, text="噪声类型")
@@ -212,10 +231,11 @@ class ImageDenoisingApp:
     def create_all_noise_params(self):
         as_int = lambda v: f"{int(v)}"
         self.gaussian_frame = ttk.Frame(self.param_frame)
-        self.sigma_scale = self._labeled_scale(self.gaussian_frame, "标准差 (σ)", 0, 100, 1, 25, as_int)
+        self.sigma_scale = self._labeled_scale(self.gaussian_frame, "标准差 σ（0~255 尺度）",
+                                               0, 100, 1, 25, as_int)
 
         self.sp_frame = ttk.Frame(self.param_frame)
-        self.sp_scale = self._labeled_scale(self.sp_frame, "噪声密度", 0, 0.5, 0.01, 0.05,
+        self.sp_scale = self._labeled_scale(self.sp_frame, "噪声密度（每个波段独立）", 0, 0.5, 0.01, 0.05,
                                             lambda v: f"{v:.2f}")
 
         self.poisson_frame = ttk.Frame(self.param_frame)
@@ -241,7 +261,7 @@ class ImageDenoisingApp:
             frame.pack(fill=tk.X, padx=5, pady=5)
 
     def create_denoise_controls(self, parent):
-        denoise_frame = ttk.LabelFrame(parent, text="传统去噪方法")
+        denoise_frame = ttk.LabelFrame(parent, text="传统去噪方法（逐波段处理）")
         denoise_frame.pack(fill=tk.X, padx=5, pady=5)
         notebook = ttk.Notebook(denoise_frame)
         notebook.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
@@ -288,7 +308,8 @@ class ImageDenoisingApp:
         dl_frame = ttk.LabelFrame(parent, text="深度学习去噪方法")
         dl_frame.pack(fill=tk.X, padx=5, pady=5)
 
-        self.model_status_label = ttk.Label(dl_frame, text="模型状态: 检查中...", justify=tk.LEFT)
+        self.model_status_label = ttk.Label(dl_frame, text="模型状态: 检查中...", justify=tk.LEFT,
+                                            wraplength=280)
         self.model_status_label.pack(padx=5, pady=5, anchor=tk.W)
 
         for text, color, name in [("🧠 MS-ResNet去噪", "#e3f2fd", "ms_resnet"),
@@ -307,18 +328,27 @@ class ImageDenoisingApp:
 
     def update_model_status(self):
         lines = [f"设备: {self.device}"]
+        bands = self.original.shape[2] if self.original is not None else None
         for name in MODEL_REGISTRY:
-            if name not in self.models:
-                state = "加载失败"
-            elif self.trained.get(name):
-                state = "已训练"
+            title = model_title(name)
+            if name in self.model_errors:
+                lines.append(f"{title}: 加载失败")
+            elif name not in self.models:
+                lines.append(f"{title}: 未训练（无权重文件）")
             else:
-                state = "未训练（无权重文件）"
-            lines.append(f"{model_title(name)}: {state}")
+                meta = self.model_meta.get(name) or {}
+                model_bands = self.models[name].bands
+                info = f"{model_bands} 波段"
+                if meta.get("noise"):
+                    info += f"，{meta['noise']}"
+                text = f"{title}: 已训练（{info}）"
+                if bands is not None and bands != model_bands:
+                    text += " ⚠ 与当前图像波段数不符"
+                lines.append(text)
         self.model_status_label.config(text="\n".join(lines))
 
     def create_quality_metrics(self, parent):
-        quality_frame = ttk.LabelFrame(parent, text="图像质量评估")
+        quality_frame = ttk.LabelFrame(parent, text="图像质量评估（去噪结果 vs 原图）")
         quality_frame.pack(fill=tk.X, padx=5, pady=5)
         metrics_frame = ttk.Frame(quality_frame)
         metrics_frame.pack(fill=tk.X, padx=5, pady=5)
@@ -326,9 +356,10 @@ class ImageDenoisingApp:
         for row, var in enumerate([self.psnr_value, self.ssim_value, self.mse_value, self.sam_value]):
             ttk.Label(metrics_frame, textvariable=var).grid(row=row, column=0, sticky=tk.W, padx=5)
 
-        help_text = "PSNR: 越高越好 (>30dB 良好)\nSSIM: 越接近1越好\nMSE: 越低越好\nSAM: 越低越好 (弧度)"
+        help_text = ("MPSNR: 各波段PSNR平均，越高越好\nMSSIM: 各波段SSIM平均，越接近1越好\n"
+                     "MSE: 越低越好\nSAM: 光谱角，越低越好")
         ttk.Label(metrics_frame, text=help_text, font=("Arial", 8), foreground="gray").grid(
-            row=0, column=1, rowspan=4, padx=10, sticky=tk.W)
+            row=0, column=1, rowspan=4, padx=6, sticky=tk.W)
 
     def create_image_display(self, parent):
         image_frame = ttk.LabelFrame(parent, text="图像显示")
@@ -343,6 +374,7 @@ class ImageDenoisingApp:
         self.fig = Figure(figsize=(10, 8), layout="constrained")
         self.canvas = FigureCanvasTkAgg(self.fig, master=image_frame)
         self.canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
+        self.canvas.mpl_connect("button_press_event", self.on_click)
 
         self.current_layout = "2x2"
         self.setup_subplots()
@@ -372,32 +404,81 @@ class ImageDenoisingApp:
         self.refresh_display()
 
     def _panels(self):
-        """当前布局下各子图要显示的 (图像, 标题)。"""
-        panels = [(self.original_img, "原始图像"),
-                  (self.noisy_img, "含噪图像"),
-                  (self.denoised_img, self.denoised_title)]
+        """当前布局下各子图要显示的内容：(图像, 标题) 或 "spectrum"（光谱曲线）。"""
+        panels = [(self.original, "原始图像"),
+                  (self.noisy, "含噪图像"),
+                  (self.denoised, self.denoised_title)]
         if self.current_layout == "single":
             # 单图视图显示最新一步的结果
             latest = [p for p in panels if p[0] is not None]
             return [latest[-1] if latest else (None, "图像显示")]
         if self.current_layout == "2x2":
-            compared = None
-            if self.noisy_img is not None and self.denoised_img is not None:
-                compared = np.hstack((self.noisy_img, self.denoised_img))
-            panels.append((compared, "图像对比（含噪 vs 去噪）"))
+            panels.append("spectrum")
         return panels
 
-    def display_image(self, ax, img, title):
+    def band_index(self):
+        if self.original is None:
+            return 0
+        return min(max(self.band_var.get(), 1), self.original.shape[2]) - 1
+
+    def display_image(self, ax, cube, title):
         ax.clear()
         ax.axis("off")
-        ax.set_title(title)
-        if img is not None:
-            ax.imshow(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
+        if self.display_mode.get() == "band" and self.original is not None:
+            title = f"{title}\n{band_label(self.band_index(), self.wavelengths)}"
+        ax.set_title(title, fontsize=10)
+        if cube is None:
+            return
+        if self.display_mode.get() == "band":
+            ax.imshow(render_band(cube, self.band_index(), self.gain), cmap="gray", vmin=0, vmax=255)
+        else:
+            ax.imshow(render_rgb(cube, self.wavelengths, self.gain))
+        if self.pixel is not None:
+            ax.plot(self.pixel[1], self.pixel[0], marker="+", color="yellow", markersize=12, mew=2)
+        self.image_axes.append(ax)
+
+    def draw_spectrum(self, ax):
+        if self.original is None or self.pixel is None:
+            ax.clear()
+            ax.axis("off")
+            ax.set_title("光谱曲线（点击图像选择像素）", fontsize=10)
+            return
+        r, c = self.pixel
+        curves = [("原始", self.original[r, c, :], {"color": "black", "lw": 2})]
+        if self.noisy is not None:
+            curves.append(("含噪", self.noisy[r, c, :], {"color": "gray", "lw": 1, "alpha": 0.6}))
+        title = f"像素 (行{r}, 列{c}) 的光谱曲线"
+        if self.denoised is not None:
+            curves.append(("去噪", self.denoised[r, c, :], {"color": "tab:red", "lw": 1.5}))
+            angle = spectral_angle(self.original[r, c, :], self.denoised[r, c, :])
+            title += f"\n去噪后光谱角 {angle:.4f} rad"
+        plot_spectra(ax, curves, self.wavelengths, title)
 
     def refresh_display(self):
-        for ax, (img, title) in zip(self.axes, self._panels()):
-            self.display_image(ax, img, title)
+        self.image_axes = []
+        for ax, panel in zip(self.axes, self._panels()):
+            if panel == "spectrum":
+                self.draw_spectrum(ax)
+            else:
+                self.display_image(ax, *panel)
         self.canvas.draw_idle()
+
+    def on_band_change(self):
+        if self.original is not None:
+            self.band_info.config(text=band_label(self.band_index(), self.wavelengths))
+            if self.display_mode.get() == "band":
+                self.refresh_display()
+
+    def on_click(self, event):
+        """点击图像选择像素，更新光谱曲线。"""
+        if self.original is None or event.inaxes not in self.image_axes or event.xdata is None:
+            return
+        h, w = self.original.shape[:2]
+        r, c = int(round(event.ydata)), int(round(event.xdata))
+        if 0 <= r < h and 0 <= c < w:
+            self.pixel = (r, c)
+            self.refresh_display()
+            self.update_status(f"已选择像素 (行{r}, 列{c})")
 
     # ===================== 后台任务 =====================
 
@@ -475,58 +556,88 @@ class ImageDenoisingApp:
             "wavelet_mode": self.wavelet_mode.get(),
         }
 
-    def trained_models(self):
-        return {n: m for n, m in self.models.items() if self.trained.get(n)}
-
     # ===================== 文件操作 =====================
 
     def load_image(self):
         if not self._check_idle():
             return
-        exts = " ".join(f"*{e}" for e in IMAGE_EXTS)
-        path = filedialog.askopenfilename(filetypes=[("图像文件", exts), ("所有文件", "*.*")])
-        if not path:
+        exts = " ".join(f"*{e}" for e in ALL_EXTS)
+        path = filedialog.askopenfilename(filetypes=[("多光谱数据 / 图像", exts), ("所有文件", "*.*")])
+        if path:
+            self._load(path)
+
+    def load_band_folder(self):
+        if not self._check_idle():
             return
-        img = imread(path)
-        if img is None:
-            messagebox.showerror("错误", "无法读取图像文件！")
-            return
-        self.original_img = img
-        self.noisy_img = None
-        self.denoised_img = None
+        path = filedialog.askdirectory(title="选择波段文件夹（如 CAVE 数据集的某个场景）")
+        if path:
+            self._load(path)
+
+    def _load(self, path):
+        self.run_async(f"正在读取: {path}", lambda: load_spectral(path),
+                       lambda result: self.set_image(*result, item_name(path)), "读取图像时出错")
+
+    def set_image(self, cube, wavelengths, name):
+        self.original = cube
+        self.noisy = None
+        self.denoised = None
         self.denoised_title = "去噪结果"
-        h, w, c = img.shape
-        self.image_info_label.config(text=f"图像: {w}x{h}, {c}通道")
+        self.wavelengths = wavelengths
+        self.image_name = name
+        self.gain = display_gain(cube, wavelengths)
+        h, w, b = cube.shape
+        self.pixel = (h // 2, w // 2)
+
+        self.band_scale.config(to=b)
+        self.band_var.set(default_rgb_bands(b, wavelengths)[1] + 1)
+        self.band_info.config(text=band_label(self.band_index(), wavelengths))
+        info = f"{name}: {w}x{h}, {b} 个波段"
+        if wavelengths:
+            info += f" ({wavelengths[0]:.0f}~{wavelengths[-1]:.0f}nm)"
+        self.image_info_label.config(text=info)
+
         self.refresh_display()
         self.reset_metrics()
-        self.update_status(f"已加载图像: {path}")
+        self.update_model_status()
+        self.update_status(f"已加载: {info}")
 
     def save_image(self):
         """保存去噪结果；还没有去噪时保存含噪图像。"""
-        if self.denoised_img is not None:
-            img, what = self.denoised_img, f"去噪结果（{self.denoised_title}）"
-        elif self.noisy_img is not None:
-            img, what = self.noisy_img, "含噪图像"
+        if self.denoised is not None:
+            cube, what = self.denoised, f"去噪结果（{self.denoised_title}）"
+        elif self.noisy is not None:
+            cube, what = self.noisy, "含噪图像"
         else:
             messagebox.showwarning("提示", "没有可保存的结果，请先添加噪声或去噪！")
             return
         path = filedialog.asksaveasfilename(
-            defaultextension=".png",
-            filetypes=[("PNG", "*.png"), ("JPEG", "*.jpg"), ("BMP", "*.bmp"), ("TIFF", "*.tif")])
+            defaultextension=".tif",
+            filetypes=[("多波段 TIFF（16 位）", "*.tif"), ("NumPy 数组（float32）", "*.npy"),
+                       ("伪彩色预览 PNG", "*.png"), ("伪彩色预览 JPEG", "*.jpg")])
         if not path:
             return
         try:
-            saved = imwrite(path, img)
+            saved = save_spectral(path, cube, self.wavelengths)
         except Exception as e:
-            messagebox.showerror("错误", f"保存图像时出错: {e}")
+            messagebox.showerror("错误", f"保存时出错: {e}")
             return
         self.update_status(f"已保存{what}: {saved}")
 
+    def _methods_for_batch(self, params):
+        methods = {
+            denoise.describe_method(m, params):
+                (lambda cube, m=m: denoise.apply_traditional(cube, m, params))
+            for m in TRADITIONAL_METHODS
+        }
+        for name, model in self.models.items():
+            methods[model_title(name)] = lambda cube, model=model: denoise_with_model(model, cube, self.device)
+        return methods
+
     def batch_process(self):
-        """对文件夹内所有图像按当前设置加噪并用全部方法去噪，结果和 metrics.csv 保存到输出文件夹。"""
+        """对文件夹内所有图像按当前设置加噪并用全部方法去噪，预览图和 metrics.csv 保存到输出文件夹。"""
         if not self._check_idle():
             return
-        in_dir = filedialog.askdirectory(title="选择输入图像文件夹（干净图像）")
+        in_dir = filedialog.askdirectory(title="选择输入文件夹（如 CAVE 目录，每个子文件夹为一个场景）")
         if not in_dir:
             return
         out_dir = filedialog.askdirectory(title="选择结果输出文件夹")
@@ -534,14 +645,7 @@ class ImageDenoisingApp:
             return
 
         noise_type, noise_params = self.noise_type.get(), self.get_noise_params()
-        params = self.get_denoise_params()
-        methods = {
-            denoise.describe_method(m, params):
-                (lambda img, m=m: denoise.apply_traditional(img, m, params))
-            for m in TRADITIONAL_METHODS
-        }
-        for name, model in self.trained_models().items():
-            methods[model_title(name)] = lambda img, model=model: denoise_with_model(model, img, self.device)
+        methods = self._methods_for_batch(self.get_denoise_params())
 
         def task():
             return batch_process(
@@ -550,8 +654,10 @@ class ImageDenoisingApp:
                 stop_event=self.stop_event)
 
         def done(result):
-            csv_path, summary = result
-            lines = [f"{name}: PSNR {m['psnr']:.2f} dB, SSIM {m['ssim']:.4f}" for name, m in summary.items()]
+            csv_path, summary, skipped = result
+            lines = [f"{name}: PSNR {m['psnr']:.2f} dB, SSIM {m['ssim']:.4f}, SAM {m['sam']:.4f}"
+                     for name, m in summary.items()]
+            lines += [f"跳过 {name}: {reason}" for name, reason in skipped.items()]
             self.update_status(f"批量处理完成，评估结果: {csv_path}")
             messagebox.showinfo("批量处理完成",
                                 f"结果已保存到:\n{out_dir}\n\n平均指标:\n" + "\n".join(lines))
@@ -562,63 +668,86 @@ class ImageDenoisingApp:
     # ===================== 加噪 / 去噪 =====================
 
     def add_noise_async(self):
-        if self.original_img is None:
+        if self.original is None:
             messagebox.showwarning("提示", "请先加载图像！")
             return
-        img, noise_type, params = self.original_img, self.noise_type.get(), self.get_noise_params()
+        cube, noise_type, params = self.original, self.noise_type.get(), self.get_noise_params()
 
-        def done(noisy):
-            self.noisy_img = noisy
-            self.denoised_img = None  # 旧的去噪结果对应旧噪声，清除
+        def task():
+            noisy = noise.apply_noise(cube, noise_type, params)
+            return noisy, metrics.psnr(cube, noisy)
+
+        def done(result):
+            self.noisy, noisy_psnr = result
+            self.denoised = None  # 旧的去噪结果对应旧噪声，清除
             self.denoised_title = "去噪结果"
             self.refresh_display()
             self.reset_metrics()
-            self.update_status(f"噪声添加完成: {noise.describe_noise(noise_type, params)}")
+            self.update_status(f"噪声添加完成: {noise.describe_noise(noise_type, params)}，"
+                               f"含噪图像 MPSNR {noisy_psnr:.2f} dB")
 
-        self.run_async("正在添加噪声...", lambda: noise.apply_noise(img, noise_type, params),
-                       done, "添加噪声时出错")
+        self.run_async("正在添加噪声...", task, done, "添加噪声时出错")
+
+    def _run_denoise(self, title, fn, note=""):
+        original, noisy = self.original, self.noisy
+
+        def task():
+            out = fn(noisy)
+            return out, metrics.evaluate(original, out)
+
+        self.run_async(f"正在进行{title}...", task,
+                       lambda result: self.show_denoised(*result, title, note), "去噪处理时出错")
 
     def denoise_async(self, method):
-        if self.noisy_img is None:
+        if self.noisy is None:
             messagebox.showwarning("提示", "请先添加噪声！")
             return
-        noisy, params = self.noisy_img, self.get_denoise_params()
-        title = denoise.describe_method(method, params)
-        self.run_async(f"正在进行{title}...",
-                       lambda: denoise.apply_traditional(noisy, method, params),
-                       lambda out: self.show_denoised(out, title), "去噪处理时出错")
+        params = self.get_denoise_params()
+        self._run_denoise(denoise.describe_method(method, params),
+                          lambda cube: denoise.apply_traditional(cube, method, params))
 
     def denoise_deep_learning_async(self, name):
-        if self.noisy_img is None:
+        if self.noisy is None:
             messagebox.showwarning("提示", "请先添加噪声！")
             return
         title = model_title(name)
+        bands = self.noisy.shape[2]
         model = self.models.get(name)
-        if model is None:
-            messagebox.showwarning("提示", f"{title} 模型未加载！")
-            return
-        if not self.trained.get(name) and not messagebox.askyesno(
-                "提示", f"{title} 还没有训练好的权重（models/{name}.pth 不存在），\n"
-                        f"随机权重的去噪结果没有参考意义。\n\n是否仍然继续？"):
-            return
-        noisy = self.noisy_img
-        self.run_async(f"正在进行{title}去噪...",
-                       lambda: denoise_with_model(model, noisy, self.device),
-                       lambda out: self.show_denoised(out, f"{title}去噪"), "深度学习去噪时出错")
+        note = ""
+        if model is not None:
+            if model.bands != bands:
+                messagebox.showwarning(
+                    "提示", f"{title} 是按 {model.bands} 个波段训练的，当前图像有 {bands} 个波段，无法直接使用。\n"
+                            f"请加载 {model.bands} 波段的数据（如 CAVE 场景），或用当前类型的数据重新训练。")
+                return
+            meta = self.model_meta.get(name) or {}
+            if meta.get("noise_type") and meta["noise_type"] != self.noise_type.get():
+                note = f"（注意：该模型是用{meta.get('noise', meta['noise_type'])}训练的）"
+        else:
+            if not messagebox.askyesno(
+                    "提示", f"{title} 还没有训练好的权重（models/{name}.pth 不存在），\n"
+                            f"随机权重的去噪结果没有参考意义。\n\n是否仍然继续？"):
+                return
+            key = (name, bands)
+            if key not in self._random_models:
+                self._random_models[key] = build_model(name, bands).to(self.device).eval()
+            model = self._random_models[key]
+        self._run_denoise(f"{title}去噪", lambda cube: denoise_with_model(model, cube, self.device), note)
 
-    def show_denoised(self, img, title):
-        self.denoised_img = img
+    def show_denoised(self, cube, m, title, note=""):
+        self.denoised = cube
         self.denoised_title = title
         self.refresh_display()
-        self.calculate_metrics()
-        self.update_status(f"去噪处理完成: {title}")
+        self.show_metrics(m)
+        self.update_status(f"去噪处理完成: {title}{note}")
 
     def compare_all_methods(self):
-        if self.noisy_img is None:
+        if self.noisy is None:
             messagebox.showwarning("提示", "请先添加噪声！")
             return
-        original, noisy, params = self.original_img, self.noisy_img, self.get_denoise_params()
-        models = self.trained_models()
+        original, noisy, params = self.original, self.noisy, self.get_denoise_params()
+        bands = noisy.shape[2]
+        models = {n: m for n, m in self.models.items() if m.bands == bands}
         skipped = [model_title(n) for n in MODEL_REGISTRY if n not in models]
 
         def task():
@@ -636,24 +765,14 @@ class ImageDenoisingApp:
 
     def show_comparison(self, items, skipped):
         window = tk.Toplevel(self.root)
-        window.title("去噪方法比较")
-        window.geometry("1400x900")
-        fig = Figure(figsize=(14, 9), layout="constrained")  # 自动排版，避免标题与图像重叠
+        window.title(f"去噪方法比较 - {self.image_name}")
+        window.geometry("1400x950")
+        fig = Figure(figsize=(14, 9.5), layout="constrained")  # 自动排版，避免标题与图像重叠
         canvas = FigureCanvasTkAgg(fig, master=window)
         canvas.get_tk_widget().pack(fill=tk.BOTH, expand=True)
-
-        cols = 3
-        rows = math.ceil(len(items) / cols)
-        for i, (title, img, m) in enumerate(items):
-            ax = fig.add_subplot(rows, cols, i + 1)
-            ax.imshow(cv2.cvtColor(img, cv2.COLOR_BGR2RGB))
-            ax.axis("off")
-            if m is not None:
-                title = (f"{title}\nPSNR: {m['psnr']:.2f} dB, SSIM: {m['ssim']:.3f}\n"
-                         f"SAM: {m['sam']:.4f} rad")
-            ax.set_title(title, fontsize=9)
+        comparison_figure(fig, items, self.wavelengths, self.gain, self.pixel)
         if skipped:
-            fig.suptitle(f"未训练、未参与比较: {'、'.join(skipped)}", fontsize=9, color="gray")
+            fig.suptitle(f"未参与比较（未训练或波段数不符）: {'、'.join(skipped)}", fontsize=9, color="gray")
         canvas.draw()
         self.update_status("方法比较完成")
 
@@ -662,7 +781,7 @@ class ImageDenoisingApp:
     def train_models(self):
         if not self._check_idle():
             return
-        data_dir = filedialog.askdirectory(title="选择训练图像文件夹（干净图像）")
+        data_dir = filedialog.askdirectory(title="选择训练数据集文件夹（如 CAVE 目录，每个子文件夹为一个场景）")
         if not data_dir:
             return
         epochs = simpledialog.askinteger("训练设置", "训练轮数 (epoch)：", initialvalue=20,
@@ -675,46 +794,47 @@ class ImageDenoisingApp:
                 "确认训练",
                 f"将使用 {desc} 训练 MS-ResNet 和 DAE-SPP 各 {epochs} 轮，\n"
                 f"并覆盖 models/ 目录下已有的权重。\n"
-                f"在 CPU 上可能需要较长时间，关闭窗口可中止训练。\n\n是否开始？"):
+                f"数据集按场景划分为训练/验证/测试集，划分结果保存在 models/split.json。\n"
+                f"在 CPU 上可能需要较长时间，关闭窗口可中止训练。\n"
+                f"（盲去噪等更多训练选项请使用命令行：python -m ms_denoise.train -h）\n\n是否开始？"):
             return
 
         names = list(MODEL_REGISTRY)
 
         def task():
-            images = load_images(data_dir)
+            train_cubes, val_samples, meta = prepare_training(
+                data_dir, noise_type=noise_type, noise_params=params,
+                progress=lambda i, n: self.report_progress(0, f"正在读取训练数据 {i}/{n}"))
             results = {}
             for k, name in enumerate(names):
-                def on_epoch(ep, total, loss, val_psnr, k=k, name=name):
+                def on_epoch(ep, total, loss, val_psnr, elapsed, k=k, name=name):
                     self.report_progress(
                         100 * (k + ep / total) / len(names),
                         f"训练 {model_title(name)}: 第 {ep}/{total} 轮, "
-                        f"loss={loss:.5f}, 验证PSNR={val_psnr:.2f} dB")
+                        f"loss={loss:.5f}, 验证MPSNR={val_psnr:.2f} dB")
                 results[name] = train_model(
-                    name, images=images, epochs=epochs, noise_type=noise_type,
-                    noise_params=params, device=self.device,
-                    progress=on_epoch, stop_event=self.stop_event)
+                    name, train_cubes, val_samples, epochs=epochs, noise_type=noise_type,
+                    noise_params=params, device=self.device, progress=on_epoch,
+                    stop_event=self.stop_event, meta=meta)
             return results
 
         def done(results):
             self.init_deep_learning_models()
-            lines = [f"{model_title(n)}: 最佳验证 PSNR {r['best_psnr']:.2f} dB" for n, r in results.items()]
+            lines = [f"{model_title(n)}: 最佳验证 MPSNR {r['best_psnr']:.2f} dB" for n, r in results.items()]
             messagebox.showinfo("训练完成", "\n".join(lines) + "\n\n权重已保存到 models/ 目录")
 
-        self.run_async(f"正在读取训练图像: {data_dir}", task, done, "训练模型时出错", determinate=True)
+        self.run_async(f"正在读取训练数据: {data_dir}", task, done, "训练模型时出错", determinate=True)
 
     # ===================== 评估指标 =====================
 
-    def calculate_metrics(self):
-        if self.original_img is None or self.denoised_img is None:
-            return
-        m = metrics.evaluate(self.original_img, self.denoised_img)
-        self.psnr_value.set(f"PSNR: {m['psnr']:.2f} dB")
-        self.ssim_value.set(f"SSIM: {m['ssim']:.4f}")
-        self.mse_value.set(f"MSE: {m['mse']:.2f}")
+    def show_metrics(self, m):
+        self.psnr_value.set(f"MPSNR: {m['psnr']:.2f} dB")
+        self.ssim_value.set(f"MSSIM: {m['ssim']:.4f}")
+        self.mse_value.set(f"MSE: {m['mse']:.3e}")
         self.sam_value.set(f"SAM: {m['sam']:.4f} rad")
 
     def reset_metrics(self):
-        for var, name in [(self.psnr_value, "PSNR"), (self.ssim_value, "SSIM"),
+        for var, name in [(self.psnr_value, "MPSNR"), (self.ssim_value, "MSSIM"),
                           (self.mse_value, "MSE"), (self.sam_value, "SAM")]:
             var.set(f"{name}: N/A")
 

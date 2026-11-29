@@ -1,13 +1,15 @@
-"""批量处理：对文件夹内每张图像加噪、用多种方法去噪，保存结果并导出评估指标 CSV。"""
+"""批量处理：对文件夹内每幅（多光谱）图像加噪、用多种方法去噪，保存伪彩色预览图并导出评估指标 CSV。"""
 
 import csv
 import os
 
+import cv2
 import numpy as np
 
-from .io_utils import imread, imwrite, list_images
+from .io_utils import find_spectral_items, item_name, load_spectral, write_image
 from .metrics import evaluate
 from .noise import apply_noise
+from .visual import display_gain, render_rgb
 
 CSV_FIELDS = ["图像", "方法", "PSNR(dB)", "SSIM", "MSE", "SAM(rad)"]
 
@@ -16,61 +18,71 @@ def _safe_name(text):
     return "".join(c if c.isalnum() or c in "-_." else "_" for c in text)
 
 
+def _save_preview(path, cube, wavelengths, gain):
+    write_image(path, cv2.cvtColor(render_rgb(cube, wavelengths, gain), cv2.COLOR_RGB2BGR))
+
+
 def batch_process(input_dir, output_dir, noise_type, noise_params, methods,
                   seed=None, progress=None, stop_event=None):
     """批量处理。
 
     Args:
-        methods: {方法名: 函数(noisy_img) -> denoised_img}，按插入顺序执行。
+        input_dir: 数据集文件夹，其中每个波段子文件夹（如 CAVE 的场景）或图像文件为一幅图像。
+        methods: {方法名: 函数(noisy_cube) -> denoised_cube}，按插入顺序执行；
+                 函数抛出 ValueError（如模型与波段数不符）时跳过该方法。
         seed: 随机种子，便于复现实验结果。
-        progress(done, total, filename): 每处理完一张图像调用一次。
+        progress(done, total, name): 每处理完一幅图像调用一次。
     Returns:
-        (csv_path, summary)；summary 为 {方法名: 平均指标 dict}。
+        (csv_path, summary, skipped)；summary 为 {方法名: 平均指标 dict}，skipped 为 {方法名: 原因}。
     """
-    paths = list_images(input_dir)
-    if not paths:
+    items = find_spectral_items(input_dir)
+    if not items:
         raise ValueError(f"文件夹中没有图像: {input_dir}")
     os.makedirs(output_dir, exist_ok=True)
     rng = np.random.default_rng(seed)
 
-    rows = []
+    rows, skipped = [], {}
     per_method = {name: [] for name in ["含噪图像", *methods]}
-    for i, path in enumerate(paths, 1):
+    for i, path in enumerate(items, 1):
         if stop_event is not None and stop_event.is_set():
             break
-        stem = os.path.splitext(os.path.basename(path))[0]
-        clean = imread(path)
-        if clean is None:
-            continue
+        name = item_name(path)
+        clean, wavelengths = load_spectral(path)
+        gain = display_gain(clean, wavelengths)
         noisy = apply_noise(clean, noise_type, noise_params, rng)
-        imwrite(os.path.join(output_dir, f"{stem}_noisy.png"), noisy)
+        _save_preview(os.path.join(output_dir, f"{name}_original.png"), clean, wavelengths, gain)
+        _save_preview(os.path.join(output_dir, f"{name}_noisy.png"), noisy, wavelengths, gain)
 
         results = {"含噪图像": noisy}
-        for name, fn in methods.items():
-            denoised = fn(noisy)
-            results[name] = denoised
-            imwrite(os.path.join(output_dir, f"{stem}_{_safe_name(name)}.png"), denoised)
+        for method, fn in methods.items():
+            try:
+                results[method] = fn(noisy)
+            except ValueError as e:
+                skipped[method] = str(e)
+                continue
+            _save_preview(os.path.join(output_dir, f"{name}_{_safe_name(method)}.png"),
+                          results[method], wavelengths, gain)
 
-        for name, img in results.items():
-            m = evaluate(clean, img)
-            per_method[name].append(m)
-            rows.append(_row(os.path.basename(path), name, m))
+        for method, cube in results.items():
+            m = evaluate(clean, cube)
+            per_method[method].append(m)
+            rows.append(_row(name, method, m))
         if progress is not None:
-            progress(i, len(paths), os.path.basename(path))
+            progress(i, len(items), name)
 
     summary = {
-        name: {k: float(np.mean([m[k] for m in ms])) for k in ms[0]}
-        for name, ms in per_method.items() if ms
+        method: {k: float(np.mean([m[k] for m in ms])) for k in ms[0]}
+        for method, ms in per_method.items() if ms
     }
-    rows.extend(_row("平均", name, m) for name, m in summary.items())
+    rows.extend(_row("平均", method, m) for method, m in summary.items())
 
     csv_path = os.path.join(output_dir, "metrics.csv")
     with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:  # utf-8-sig 方便 Excel 打开中文
         writer = csv.writer(f)
         writer.writerow(CSV_FIELDS)
         writer.writerows(rows)
-    return csv_path, summary
+    return csv_path, summary, skipped
 
 
 def _row(image, method, m):
-    return [image, method, f"{m['psnr']:.4f}", f"{m['ssim']:.4f}", f"{m['mse']:.4f}", f"{m['sam']:.4f}"]
+    return [image, method, f"{m['psnr']:.4f}", f"{m['ssim']:.4f}", f"{m['mse']:.6g}", f"{m['sam']:.4f}"]

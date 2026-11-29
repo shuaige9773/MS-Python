@@ -1,6 +1,7 @@
 """深度学习去噪模型及推理。
 
-注意：各层的属性名与原 MS.py 保持一致，原来训练好的 .pth 权重可以直接加载。
+输入输出通道数等于波段数（CAVE 数据集为 31）。
+各层的属性名与原 MS.py 保持一致，原来训练好的 3 通道 .pth 权重仍可直接加载。
 """
 
 from pathlib import Path
@@ -64,6 +65,10 @@ class MSResNet(nn.Module):
             *[ResidualBlock(num_features, use_se=True) for _ in range(num_blocks)]
         )
         self.conv_out = nn.Conv2d(num_features, out_channels, 3, padding=1)
+
+    @property
+    def bands(self):
+        return self.conv_in.in_channels
 
     def forward(self, x):
         noise = self.conv_out(self.res_blocks(self.conv_in(x)))
@@ -129,6 +134,10 @@ class DAE_SPP(nn.Module):
     def size_multiple(self):
         return 2 ** (len(self.encoder) - 1)
 
+    @property
+    def bands(self):
+        return self.encoder[0][0].in_channels
+
     def forward(self, x):
         skips = []
         for i, down in enumerate(self.encoder):
@@ -153,6 +162,9 @@ MODEL_REGISTRY = {
     "dae_spp": ("DAE-SPP", DAE_SPP),
 }
 
+# 旧版权重文件（只保存了 state_dict）中，用来推断输入波段数的参数名
+_INPUT_WEIGHTS = ("conv_in.weight", "encoder.0.0.weight")
+
 
 def model_title(name):
     return MODEL_REGISTRY[name][0]
@@ -166,47 +178,72 @@ def default_device():
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
-def build_model(name):
+def build_model(name, bands=3):
+    """创建输入、输出均为 bands 个波段的模型。"""
     if name not in MODEL_REGISTRY:
         raise ValueError(f"未知的模型: {name}")
-    return MODEL_REGISTRY[name][1]()
+    return MODEL_REGISTRY[name][1](in_channels=bands, out_channels=bands)
+
+
+def save_checkpoint(path, name, model, meta=None):
+    """保存权重及元信息（波段数、训练噪声、数据集划分等）。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+    torch.save({"model": name, "bands": model.bands, "state_dict": state, "meta": meta or {}}, path)
+
+
+def read_checkpoint(path, device="cpu"):
+    """读取权重文件，返回 (state_dict, bands, meta)。兼容旧版只保存 state_dict 的文件。"""
+    ckpt = torch.load(path, map_location=device, weights_only=True)
+    if isinstance(ckpt, dict) and "state_dict" in ckpt:
+        return ckpt["state_dict"], int(ckpt["bands"]), dict(ckpt.get("meta") or {})
+    for key in _INPUT_WEIGHTS:
+        if key in ckpt:
+            return ckpt, int(ckpt[key].shape[1]), {}
+    raise ValueError(f"无法识别的权重文件: {path}")
 
 
 def load_model(name, device, weights_dir=None):
-    """创建模型并加载权重。返回 (model, trained)，trained 表示是否找到了训练好的权重。"""
-    model = build_model(name).to(device)
+    """加载训练好的模型，返回 (model, meta)；权重文件不存在时返回 (None, None)。"""
     path = weights_path(name, weights_dir)
-    trained = path.exists()
-    if trained:
-        state = torch.load(path, map_location=device, weights_only=True)
-        model.load_state_dict(state)
-    model.eval()  # 无论是否有权重都切到推理模式，避免 BatchNorm 使用单张图的统计量
-    return model, trained
+    if not path.exists():
+        return None, None
+    state, bands, meta = read_checkpoint(path, device)
+    model = build_model(name, bands).to(device)
+    model.load_state_dict(state)
+    model.eval()  # 推理模式：BatchNorm 使用训练时统计的均值和方差
+    return model, meta
 
 
-def image_to_tensor(img):
-    """H×W×C uint8 → 1×C×H×W float32，范围 [0, 1]。"""
-    arr = np.ascontiguousarray(img.transpose(2, 0, 1))
-    return torch.from_numpy(arr).float().unsqueeze(0) / 255.0
+def cube_to_tensor(cube):
+    """H×W×B → 1×B×H×W float32 张量。"""
+    arr = np.ascontiguousarray(np.asarray(cube, dtype=np.float32).transpose(2, 0, 1))
+    return torch.from_numpy(arr).unsqueeze(0)
 
 
-def tensor_to_image(tensor):
-    """1×C×H×W → H×W×C uint8。"""
+def tensor_to_cube(tensor):
+    """1×B×H×W → H×W×B float32 数组。"""
     arr = tensor.squeeze(0).detach().cpu().numpy().transpose(1, 2, 0)
-    return np.clip(arr * 255.0, 0, 255).round().astype(np.uint8)
+    return np.ascontiguousarray(arr, dtype=np.float32)
 
 
-def denoise_with_model(model, img, device=None):
-    """用模型对单张 uint8 图像去噪，自动填充到模型要求的尺寸倍数后再裁剪回原尺寸。"""
+def denoise_with_model(model, cube, device=None):
+    """用模型对一幅多光谱图像去噪，输出截断到 [0, 1]。
+
+    自动把图像填充到模型要求的尺寸倍数（DAE-SPP 为 8），推理后再裁剪回原尺寸。
+    """
+    if cube.shape[2] != model.bands:
+        raise ValueError(f"模型按 {model.bands} 个波段训练，当前图像有 {cube.shape[2]} 个波段")
     device = device or next(model.parameters()).device
-    h, w = img.shape[:2]
+    h, w = cube.shape[:2]
     multiple = getattr(model, "size_multiple", 1)
-    x = image_to_tensor(img).to(device)
+    x = cube_to_tensor(cube).to(device)
     pad_h, pad_w = (-h) % multiple, (-w) % multiple
     if pad_h or pad_w:
         x = F.pad(x, (0, pad_w, 0, pad_h), mode="replicate")
 
     model.eval()
     with torch.no_grad():
-        y = model(x)
-    return tensor_to_image(y[..., :h, :w])
+        y = model(x).clamp_(0, 1)
+    return tensor_to_cube(y[..., :h, :w])
